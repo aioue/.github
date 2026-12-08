@@ -4,7 +4,7 @@ Workflows that the other aioue repositories call, so a fix lands everywhere at o
 
 ## bot-pr-merge
 
-`.github/workflows/bot-pr-merge.yml` merges Dependabot pull requests (and, if asked, release-please pull requests) once every check on the head commit has passed. Then it starts the workflows that a push to the base branch would have started.
+`.github/workflows/bot-pr-merge.yml` merges Dependabot pull requests once every check on the head commit has passed. Then it starts the workflows that a push to the base branch would have started.
 
 Behaviour:
 

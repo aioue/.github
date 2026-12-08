@@ -1,4 +1,9 @@
-# Merges a bot pull request once every check on its head commit has passed.
+# Merges a Dependabot pull request once every check on its head commit has passed.
+#
+# Only Dependabot: a PR opened with GITHUB_TOKEN (release-please, say) gets
+# checks whose completion raises no workflow_run event, so this job would never
+# see them finish. Such a workflow merges its own PR (see pocket-nebula's
+# release.yml).
 #
 # Called from a `workflow_run` workflow in each repository (see README.md), so it
 # runs from the default branch with a write token and never checks out PR code.
@@ -34,12 +39,6 @@ on:
           a merge. Each one needs a workflow_dispatch trigger.
         type: string
         default: ""
-      release-branch-prefix:
-        description: >-
-          Also merge github-actions[bot] pull requests whose head branch starts
-          with this prefix, such as release-please--.
-        type: string
-        default: ""
       merge-method:
         description: squash, merge or rebase. Empty picks the first the repository allows, in that order.
         type: string
@@ -72,7 +71,6 @@ jobs:
           MERGE_MAJORS: ${{ inputs.merge-majors }}
           MAJOR_ALLOW: ${{ inputs.major-allow }}
           DISPATCH: ${{ inputs.dispatch }}
-          RELEASE_PREFIX: ${{ inputs.release-branch-prefix }}
           MERGE_METHOD: ${{ inputs.merge-method }}
         run: |
           set -euo pipefail
@@ -196,12 +194,6 @@ jobs:
                   gh api "repos/$GH_REPO/issues/$pr/comments" -f body="$marker
           Not merged automatically: $(awk -F'\t' '{printf "`%s` (%s); ", $1, $2}' <<<"$blocked")a major update or an image change can break code that pull request checks never run, such as release workflows. Merge it by hand once it looks safe." >/dev/null
                 fi
-                exit 0
-              fi
-              ;;
-            'github-actions[bot]')
-              if [ -z "$RELEASE_PREFIX" ] || [[ "$head_ref" != "$RELEASE_PREFIX"* ]]; then
-                note "PR #$pr is from github-actions[bot] but not a release branch."
                 exit 0
               fi
               ;;
