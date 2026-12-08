@@ -1,0 +1,243 @@
+# Merges a bot pull request once every check on its head commit has passed.
+#
+# Called from a `workflow_run` workflow in each repository (see README.md), so it
+# runs from the default branch with a write token and never checks out PR code.
+# The same job works in public and private repositories: it needs neither
+# branch protection nor native auto-merge, which GitHub Free does not offer on
+# private repositories, and it avoids `pull_request_target`, which GitHub blocks
+# on public repositories by default since 2026-12-02.
+#
+# Merges made with GITHUB_TOKEN raise no push event, so the default branch's own
+# CI, image builds and release-please would never see a bot merge. A
+# workflow_dispatch from GITHUB_TOKEN is the documented exception, so after a
+# merge this job starts the workflows named in `dispatch`.
+name: Bot PR merge
+
+on:
+  workflow_call:
+    inputs:
+      merge-majors:
+        description: >-
+          Also merge semver-major updates. Off by default: a major can break a
+          path PR checks never run, such as a tag-only release workflow.
+        type: boolean
+        default: false
+      major-allow:
+        description: >-
+          Extended regex of dependency names whose major updates merge anyway,
+          for calendar-versioned packages such as org.json (20231013 -> 20250107).
+        type: string
+        default: ""
+      dispatch:
+        description: >-
+          Space-separated workflow file names to start on the base branch after
+          a merge. Each one needs a workflow_dispatch trigger.
+        type: string
+        default: ""
+      release-branch-prefix:
+        description: >-
+          Also merge github-actions[bot] pull requests whose head branch starts
+          with this prefix, such as release-please--.
+        type: string
+        default: ""
+      merge-method:
+        description: squash, merge or rebase. Empty picks the first the repository allows, in that order.
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    permissions:
+      # Dispatch the follow-up workflows.
+      actions: write
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+    steps:
+      - name: Merge when eligible and green
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Every gh call reads the repository from GH_REPO: there is no checkout.
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          MERGE_MAJORS: ${{ inputs.merge-majors }}
+          MAJOR_ALLOW: ${{ inputs.major-allow }}
+          DISPATCH: ${{ inputs.dispatch }}
+          RELEASE_PREFIX: ${{ inputs.release-branch-prefix }}
+          MERGE_METHOD: ${{ inputs.merge-method }}
+        run: |
+          set -euo pipefail
+          note() { echo "$*"; echo "$*" >> "$GITHUB_STEP_SUMMARY"; }
+
+          if [ "$EVENT_NAME" != workflow_run ]; then
+            echo "::error::Call this workflow from a workflow_run trigger."
+            exit 1
+          fi
+          if [ "$RUN_CONCLUSION" != success ]; then
+            note "Triggering run ended $RUN_CONCLUSION; nothing to do."
+            exit 0
+          fi
+          # A fork's branch name could imitate a bot branch. Only same-repo heads.
+          if [ "$HEAD_REPO" != "$GH_REPO" ]; then
+            note "Head is in $HEAD_REPO, not this repository; skipping."
+            exit 0
+          fi
+
+          # Push-triggered runs (morphe's Release) carry no pull_requests, so
+          # fall back to the open PR whose head is this exact commit.
+          pr=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '.pull_requests[0].number // empty')
+          if [ -z "$pr" ]; then
+            pr=$(gh api "repos/$GH_REPO/pulls?state=open&per_page=100" \
+              --jq "map(select(.head.sha == \"$HEAD_SHA\"))[0].number // empty")
+          fi
+          if [ -z "$pr" ]; then
+            note "No open pull request at $HEAD_BRANCH@$HEAD_SHA."
+            exit 0
+          fi
+
+          gh api "repos/$GH_REPO/pulls/$pr" > pr.json
+          author=$(jq -r .user.login pr.json)
+          head_ref=$(jq -r .head.ref pr.json)
+          base_ref=$(jq -r .base.ref pr.json)
+          if [ "$(jq -r .state pr.json)" != open ] || [ "$(jq -r .draft pr.json)" = true ]; then
+            note "PR #$pr is closed or a draft."
+            exit 0
+          fi
+          # A newer commit has its own checks and its own run of this job.
+          if [ "$(jq -r .head.sha pr.json)" != "$HEAD_SHA" ]; then
+            note "PR #$pr has moved past $HEAD_SHA; its newer run will decide."
+            exit 0
+          fi
+
+          case "$author" in
+            'dependabot[bot]')
+              gh api "repos/$GH_REPO/pulls/$pr/commits?per_page=100" > commits.json
+              # A commit from anyone else means a person changed the PR: leave it to them.
+              others=$(jq -r '[.[] | select(.author.login != "dependabot[bot]")] | length' commits.json)
+              if [ "$others" != 0 ]; then
+                note "PR #$pr has commits not made by Dependabot; leaving for review."
+                exit 0
+              fi
+              # Dependabot writes the update metadata into its commit message,
+              # one entry per dependency, grouped updates included. This is the
+              # same source dependabot/fetch-metadata reads.
+              jq -r '.[].commit.message' commits.json > message.txt
+              meta=$(python3 - <<'PY'
+          import re
+          text = open("message.txt").read()
+          names = re.findall(r"^- dependency-name: (.+)$", text, re.M)
+          types = re.findall(r"^\s+update-type: (\S+)$", text, re.M)
+          print(len(names), len(types))
+          for name, kind in zip(names, types):
+              print(f"{kind}\t{name.strip()}")
+          PY
+              )
+              read -r n_names n_types <<<"$(head -1 <<<"$meta")"
+              updates=$(tail -n +2 <<<"$meta")
+              if [ "$n_names" = 0 ]; then
+                note "PR #$pr has no Dependabot update metadata; leaving for review."
+                exit 0
+              fi
+              # Security updates and some ecosystems omit update-type. Treat a
+              # missing type like a major: someone looks at it.
+              majors=""
+              if [ "$n_types" != "$n_names" ]; then
+                majors="(update type not stated)"
+              else
+                majors=$(awk -F'\t' '$1 == "version-update:semver-major" {print $2}' <<<"$updates")
+              fi
+              if [ -n "$majors" ] && [ "$MERGE_MAJORS" != true ]; then
+                blocked=$(grep -Ev "${MAJOR_ALLOW:-^\$}" <<<"$majors" || true)
+                if [ -n "$blocked" ]; then
+                  note "PR #$pr has major updates; leaving for review: $(tr '\n' ' ' <<<"$blocked")"
+                  marker='<!-- bot-pr-merge:major -->'
+                  bodies=$(gh api "repos/$GH_REPO/issues/$pr/comments?per_page=100" --jq '.[].body')
+                  if ! grep -qF "$marker" <<<"$bodies"; then
+                    gh api "repos/$GH_REPO/issues/$pr/comments" -f body="$marker
+          Not merged automatically: a major update can break code that pull request checks never run, such as release workflows. Merge it by hand once it looks safe." >/dev/null
+                  fi
+                  exit 0
+                fi
+              fi
+              ;;
+            'github-actions[bot]')
+              if [ -z "$RELEASE_PREFIX" ] || [[ "$head_ref" != "$RELEASE_PREFIX"* ]]; then
+                note "PR #$pr is from github-actions[bot] but not a release branch."
+                exit 0
+              fi
+              ;;
+            *)
+              note "PR #$pr is by $author, not a bot this job merges."
+              exit 0
+              ;;
+          esac
+
+          # Every check on the head commit must be done and green, not only the
+          # workflow that triggered this run. Checks the caller cannot list in
+          # its workflow_run (CodeQL default setup, other workflows) may still be
+          # running, and nothing would call this job again once they end, so
+          # wait for them here. 30 minutes covers the slowest CI in these repos.
+          deadline=$(( $(date +%s) + 1800 ))
+          while :; do
+            checks=$(gh api --paginate "repos/$GH_REPO/commits/$HEAD_SHA/check-runs?per_page=100" \
+              --jq '.check_runs[] | [.name, .status, (.conclusion // "")] | @tsv')
+            pending=$(awk -F'\t' '$2 != "completed" {print $1}' <<<"$checks")
+            [ -z "$pending" ] && break
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              note "PR #$pr: gave up waiting for $(tr '\n' ' ' <<<"$pending")"
+              exit 1
+            fi
+            echo "Waiting for: $(tr '\n' ' ' <<<"$pending")"
+            sleep 30
+          done
+          failed=$(awk -F'\t' '$3 != "success" && $3 != "neutral" && $3 != "skipped" {print $1 " (" $3 ")"}' <<<"$checks")
+          if [ -n "$failed" ]; then
+            note "PR #$pr: not merging, checks did not pass: $(tr '\n' ' ' <<<"$failed")"
+            exit 0
+          fi
+          # The combined status is "pending" when there are no statuses at all.
+          read -r st_state st_count <<<"$(gh api "repos/$GH_REPO/commits/$HEAD_SHA/status" --jq '"\(.state) \(.total_count)"')"
+          if [ "$st_count" != 0 ] && [ "$st_state" != success ]; then
+            note "PR #$pr: commit status is $st_state; not merging."
+            exit 0
+          fi
+
+          method="$MERGE_METHOD"
+          if [ -z "$method" ]; then
+            method=$(gh api "repos/$GH_REPO" --jq 'if .allow_squash_merge then "squash" elif .allow_merge_commit then "merge" else "rebase" end')
+          fi
+          # sha pins the merge to the commit whose checks were read above.
+          if ! gh api -X PUT "repos/$GH_REPO/pulls/$pr/merge" -f sha="$HEAD_SHA" -f merge_method="$method" > merge.json 2> merge.err; then
+            cat merge.err
+            # Two callers can race on the same PR; the loser finds it merged.
+            if [ "$(gh api "repos/$GH_REPO/pulls/$pr" --jq .merged)" = true ]; then
+              note "PR #$pr was merged by another run."
+              exit 0
+            fi
+            state=$(gh api "repos/$GH_REPO/pulls/$pr" --jq .mergeable_state)
+            # Branch protection that requires an up-to-date branch rejects a PR
+            # once an earlier merge moves the base. Dependabot rebases on
+            # request; its new commit reruns CI, which brings this job back.
+            if [ "$state" = behind ] && [ "$author" = 'dependabot[bot]' ]; then
+              gh api "repos/$GH_REPO/issues/$pr/comments" -f body='@dependabot rebase' >/dev/null
+              note "PR #$pr is behind $base_ref; asked Dependabot to rebase."
+              exit 0
+            fi
+            note "PR #$pr could not be merged (mergeable_state: $state)."
+            exit 1
+          fi
+          note "Merged PR #$pr ($method) into $base_ref."
+
+          for wf in $DISPATCH; do
+            gh api -X POST "repos/$GH_REPO/actions/workflows/$wf/dispatches" -f ref="$base_ref"
+            note "Started $wf on $base_ref."
+          done

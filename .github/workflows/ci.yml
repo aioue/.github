@@ -1,0 +1,22 @@
+# Every aioue repository calls bot-pr-merge.yml from main, so a broken edit
+# stops bot merges everywhere. Lint (including shellcheck of run: scripts)
+# before it lands.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: pipx run --spec actionlint-py==1.7.12.25 actionlint
