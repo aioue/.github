@@ -131,42 +131,72 @@ jobs:
               # one entry per dependency, grouped updates included. This is the
               # same source dependabot/fetch-metadata reads.
               jq -r '.[].commit.message' commits.json > message.txt
-              meta=$(python3 - <<'PY'
-          import re
+              # Prints "none" when there is no metadata, then one line per
+              # update that needs a person: name, tab, reason.
+              blocked=$(HEAD_REF="$head_ref" python3 - <<'PY'
+          import os, re
+
           text = open("message.txt").read()
-          names = re.findall(r"^- dependency-name: (.+)$", text, re.M)
-          types = re.findall(r"^\s+update-type: (\S+)$", text, re.M)
-          print(len(names), len(types))
-          for name, kind in zip(names, types):
-              print(f"{kind}\t{name.strip()}")
+          entries = re.findall(r"^- dependency-name: (.+)\n((?:  .+\n)*)", text, re.M)
+          if not entries:
+              print("none")
+              raise SystemExit
+          if os.environ["MERGE_MAJORS"] == "true":
+              raise SystemExit
+          allow = os.environ.get("MAJOR_ALLOW", "")
+
+          # Security updates (often of indirect packages) carry no update-type,
+          # only "Updates `x` from A to B" or "Bumps [x](...) from A to B" lines.
+          moves = {}
+          for m in re.finditer(r"^Updates `([^`]+)` from (\S+) to (\S+?)\.?$", text, re.M):
+              moves.setdefault(m[1], []).append((m[2], m[3]))
+          for m in re.finditer(r"^Bumps (?:\[([^\]]+)\]\([^)]*\)|(\S+)) from (\S+) to (\S+?)\.?$", text, re.M):
+              moves.setdefault(m[1] or m[2], []).append((m[3], m[4]))
+
+          def major(version):
+              # 0.x releases break on a minor bump, so the minor counts there.
+              # Anything that is not a dotted number (git SHAs) returns None.
+              m = re.match(r"v?(\d+)(?:\.(\d+))?", version)
+              if not m:
+                  return None
+              return (m[1], m[2] if m[1] == "0" else None)
+
+          for name, fields in entries:
+              name = name.strip()
+              if allow and re.search(allow, name):
+                  continue
+              kind = re.search(r"update-type: (\S+)", fields)
+              if kind:
+                  if kind[1] == "version-update:semver-major":
+                      print(f"{name}\tmajor update")
+                  continue
+              # A Docker tag such as 3.14-slim -> 3.15-slim changes the runtime.
+              if os.environ["HEAD_REF"].startswith("dependabot/docker/"):
+                  print(f"{name}\timage tag change")
+                  continue
+              pairs = moves.get(name)
+              if not pairs:
+                  print(f"{name}\tno version change stated")
+                  continue
+              for old, new in pairs:
+                  if major(old) is None or major(old) != major(new):
+                      print(f"{name}\tmajor update ({old} -> {new})")
+                      break
           PY
               )
-              read -r n_names n_types <<<"$(head -1 <<<"$meta")"
-              updates=$(tail -n +2 <<<"$meta")
-              if [ "$n_names" = 0 ]; then
+              if [ "$blocked" = none ]; then
                 note "PR #$pr has no Dependabot update metadata; leaving for review."
                 exit 0
               fi
-              # Security updates and some ecosystems omit update-type. Treat a
-              # missing type like a major: someone looks at it.
-              majors=""
-              if [ "$n_types" != "$n_names" ]; then
-                majors="(update type not stated)"
-              else
-                majors=$(awk -F'\t' '$1 == "version-update:semver-major" {print $2}' <<<"$updates")
-              fi
-              if [ -n "$majors" ] && [ "$MERGE_MAJORS" != true ]; then
-                blocked=$(grep -Ev "${MAJOR_ALLOW:-^\$}" <<<"$majors" || true)
-                if [ -n "$blocked" ]; then
-                  note "PR #$pr has major updates; leaving for review: $(tr '\n' ' ' <<<"$blocked")"
-                  marker='<!-- bot-pr-merge:major -->'
-                  bodies=$(gh api "repos/$GH_REPO/issues/$pr/comments?per_page=100" --jq '.[].body')
-                  if ! grep -qF "$marker" <<<"$bodies"; then
-                    gh api "repos/$GH_REPO/issues/$pr/comments" -f body="$marker
-          Not merged automatically: a major update can break code that pull request checks never run, such as release workflows. Merge it by hand once it looks safe." >/dev/null
-                  fi
-                  exit 0
+              if [ -n "$blocked" ]; then
+                note "PR #$pr needs review: $(awk -F'\t' '{printf "%s (%s); ", $1, $2}' <<<"$blocked")"
+                marker='<!-- bot-pr-merge:major -->'
+                bodies=$(gh api "repos/$GH_REPO/issues/$pr/comments?per_page=100" --jq '.[].body')
+                if ! grep -qF "$marker" <<<"$bodies"; then
+                  gh api "repos/$GH_REPO/issues/$pr/comments" -f body="$marker
+          Not merged automatically: $(awk -F'\t' '{printf "`%s` (%s); ", $1, $2}' <<<"$blocked")a major update or an image change can break code that pull request checks never run, such as release workflows. Merge it by hand once it looks safe." >/dev/null
                 fi
+                exit 0
               fi
               ;;
             'github-actions[bot]')
