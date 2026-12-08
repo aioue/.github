@@ -10,7 +10,12 @@ Behaviour:
 
 - **Safe in public and private repos.** It runs from `workflow_run`, so it uses the default branch's code with a write token and never checks out PR code. It needs no `pull_request_target`, no branch protection and no native auto-merge, none of which GitHub Free offers on private repositories.
 - **Waits for every check, not just the caller's.** It covers CodeQL default setup and other workflows, for up to 30 minutes.
-- **Leaves majors for review.** Semver-major updates, and updates with no stated update type (Docker tags, some security updates), get one comment and are left open. A major can break code that PR checks never run, such as a tag-only release workflow. Opt in with `merge-majors: true`, or allow named packages with `major-allow`.
+- **Leaves majors for review.** It posts one comment and leaves the PR open for these:
+  - semver-major updates (for 0.x, a minor bump counts as major);
+  - Docker tag changes such as `3.14-slim` to `3.15-slim`;
+  - git SHA bumps.
+
+  A major can break code that PR checks never run, such as a tag-only release workflow. Security updates often carry no update type, so the job compares the "from A to B" versions in the commit message. Opt in to majors with `merge-majors: true`, or allow named packages with `major-allow`.
 - **Leaves PRs that a person has changed.** Any commit not made by Dependabot keeps the PR for review.
 - **Starts the follow-up workflows.** GITHUB_TOKEN merges raise no push event, so the base branch's CI, image builds and release-please would otherwise never see a bot merge. `dispatch` names the workflows to start, and each needs a `workflow_dispatch` trigger.
 - **Handles strict branch protection.** When a PR falls behind an "up to date" rule, it asks Dependabot to rebase, and the rebased commit's CI brings the job back.
