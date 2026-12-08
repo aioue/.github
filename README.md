@@ -76,9 +76,12 @@ updates:
   - package-ecosystem: pip   # or uv, npm, gradle, docker, bundler, ...
     directory: /
     schedule: {interval: weekly, day: monday, time: "06:00", timezone: Europe/London}
+    # docker, github-actions and some others accept default-days only.
     cooldown: {default-days: 7, semver-patch-days: 3, semver-minor-days: 7, semver-major-days: 14}
     groups:
       minor-patch: {update-types: [minor, patch]}
 ```
 
 Repository settings: Dependabot alerts and Dependabot security updates on.
+
+Dependabot checks the config on every commit that changes it (the `.github/dependabot.yml` check). An invalid config stops every update in the repository, so look at that check before merging.
