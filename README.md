@@ -18,6 +18,7 @@ Behaviour:
   A major can break code that PR checks never run, such as a tag-only release workflow. Security updates often carry no update type, so the job compares the "from A to B" versions in the commit message. Opt in to majors with `merge-majors: true`, or allow named packages with `major-allow`.
 - **Leaves PRs that a person has changed.** Any commit not made by Dependabot keeps the PR for review.
 - **Starts the follow-up workflows.** GITHUB_TOKEN merges raise no push event, so the base branch's CI, image builds and release-please would otherwise never see a bot merge. `dispatch` names the workflows to start, and each needs a `workflow_dispatch` trigger.
+- **Does not merge release-please PRs.** Checks on a PR opened with GITHUB_TOKEN raise no `workflow_run`, even after approval. A repo that wants its release PR merged does it in its own release workflow, as pocket-nebula's `release.yml` does (it merges the PR and re-dispatches itself).
 - **Handles strict branch protection.** When a PR falls behind an "up to date" rule, it asks Dependabot to rebase, and the rebased commit's CI brings the job back.
 
 ### Caller
